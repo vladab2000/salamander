@@ -1139,6 +1139,82 @@ void CDuplicateCandidates::Examine(CGrepData* data)
     return;
 }
 
+void SetGrepUtf8Patterns(CGrepData& grepData, const char* text, BOOL regular, BOOL hexMode, BOOL caseSensitive)
+{
+    grepData.SearchDataUtf8Count = 0;
+    grepData.UseRegExpUtf8 = FALSE;
+    if (!regular && hexMode)
+        return; // bytes are searched, no text
+
+    // only texts with non-ASCII characters differ in UTF-8 (ASCII is the same in all encodings)
+    const unsigned char* s = (const unsigned char*)text;
+    while (*s != 0 && *s < 0x80)
+        s++;
+    if (*s == 0)
+        return;
+
+    WCHAR wide[GREP_TEXT_LEN];
+    if (MultiByteToWideChar(CP_ACP, 0, text, -1, wide, GREP_TEXT_LEN) <= 0)
+        return;
+    WORD flags = (WORD)(sfForward | (caseSensitive ? sfCaseSensitive : 0));
+    char utf8[3 * GREP_TEXT_LEN + 1];
+
+    if (regular)
+    {
+        // only the text as typed: case variants would break the meaning of escapes (e.g. \w vs. \W)
+        if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, sizeof(utf8), NULL, NULL) > 0 &&
+            grepData.RegExpUtf8.Set(utf8, flags))
+        {
+            grepData.UseRegExpUtf8 = TRUE;
+        }
+        return;
+    }
+
+    // case insensitive search: the search engine ignores the case of ASCII letters only, so search
+    // also the typical case variants of the text: all lower, all upper and capitalized (first letter
+    // upper, the rest lower)
+    WCHAR variants[GREP_UTF8_PATTERNS][GREP_TEXT_LEN];
+    int variantsCount = 0;
+    lstrcpynW(variants[variantsCount++], wide, GREP_TEXT_LEN);
+    if (!caseSensitive)
+    {
+        DWORD len = (DWORD)lstrlenW(wide);
+        lstrcpynW(variants[variantsCount], wide, GREP_TEXT_LEN);
+        CharLowerBuffW(variants[variantsCount++], len);
+        lstrcpynW(variants[variantsCount], wide, GREP_TEXT_LEN);
+        CharUpperBuffW(variants[variantsCount++], len);
+        lstrcpynW(variants[variantsCount], variants[1], GREP_TEXT_LEN); // all lower
+        if (len > 0)
+            CharUpperBuffW(variants[variantsCount], 1);
+        variantsCount++;
+    }
+
+    char added[GREP_UTF8_PATTERNS][3 * GREP_TEXT_LEN + 1];
+    for (int i = 0; i < variantsCount; i++)
+    {
+        int len = WideCharToMultiByte(CP_UTF8, 0, variants[i], -1, utf8, sizeof(utf8), NULL, NULL);
+        if (len <= 1)
+            continue;
+        len--; // without the null terminator
+        // UTF-8 makes sense only if its bytes differ from the ANSI text (which is searched anyway)
+        BOOL duplicate = strcmp(utf8, text) == 0;
+        for (int j = 0; j < grepData.SearchDataUtf8Count; j++)
+        {
+            if (strcmp(added[j], utf8) == 0)
+            {
+                duplicate = TRUE;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        CSearchData* searchData = &grepData.SearchDataUtf8[grepData.SearchDataUtf8Count];
+        searchData->Set(utf8, len, flags);
+        if (searchData->IsGood())
+            strcpy(added[grepData.SearchDataUtf8Count++], utf8);
+    }
+}
+
 //*********************************************************************************
 //
 // CSearchForData
@@ -1158,7 +1234,7 @@ void CSearchForData::Set(const char* dir, const char* masksGroup, BOOL includeSu
 
 #define SEARCH_SIZE 10000 // must be greater than the maximum string length
 
-int SearchForward(CGrepData* data, char* txt, int size, int off)
+int SearchForward(CGrepData* data, CSearchData* searchData, char* txt, int size, int off)
 {
     if (size < 0)
         return -1;
@@ -1166,13 +1242,13 @@ int SearchForward(CGrepData* data, char* txt, int size, int off)
     int found;
     while (!data->StopSearch)
     {
-        if (curSize >= data->SearchData.GetLength())
-            found = data->SearchData.SearchForward(txt + curOff, curSize, 0); // find
+        if (curSize >= searchData->GetLength())
+            found = searchData->SearchForward(txt + curOff, curSize, 0); // find
         else
             break; // not found
         if (found == -1)
         {
-            curOff += curSize - data->SearchData.GetLength() + 1;
+            curOff += curSize - searchData->GetLength() + 1;
             curSize = min(SEARCH_SIZE, size - curOff);
         }
         else
@@ -1183,6 +1259,45 @@ int SearchForward(CGrepData* data, char* txt, int size, int off)
 
 //
 // ****************************************************************************
+
+// returns TRUE if the byte 'c' cannot be part of a word (whole words search); 'utf8' is TRUE when
+// a UTF-8 pattern is searched: all non-ASCII bytes are then parts of (UTF-8 encoded) letters
+inline BOOL IsGrepWordBoundary(unsigned char c, BOOL utf8)
+{
+    return c != '_' && IsNotAlphaNorNum[c] && (!utf8 || c < 0x80);
+}
+
+// searches the line 'beg'-'end' for the regular expression 're' (whole words if 'wholeWords' is TRUE);
+// returns 1 = found, 0 = not found, -1 = error (the error was logged)
+int GrepRegExpLine(CGrepData* data, CRegularExpression& re, char* beg, char* end, BOOL utf8)
+{
+    if (!re.SetLine(beg, end))
+    {
+        FIND_LOG_ITEM log;
+        log.Flags = FLI_ERROR;
+        log.Text = re.GetLastErrorText();
+        log.Path = NULL;
+        SendMessage(data->HWindow, WM_USER_ADDLOG, (WPARAM)&log, 0);
+        return -1; // do not search this file further
+    }
+    int foundLen, start = 0;
+    while (1)
+    {
+        int found = re.SearchForward(start, foundLen);
+        if (found == -1)
+            return 0;
+        if (!data->WholeWords)
+            return 1;
+        if ((found == 0 || IsGrepWordBoundary(*(beg + found - 1), utf8)) &&
+            (found + foundLen == (end - beg) || IsGrepWordBoundary(*(beg + found + foundLen), utf8)))
+        {
+            return 1;
+        }
+        start = found + 1;
+        if (start >= end - beg)
+            return 0;
+    }
+}
 
 BOOL TestFileContentAux(BOOL& ok, CQuadWord& fileOffset, const CQuadWord& totalSize,
                         DWORD viewSize, const char* path, char* txt, CGrepData* data)
@@ -1253,43 +1368,15 @@ BOOL TestFileContentAux(BOOL& ok, CQuadWord& fileOffset, const CQuadWord& totalS
                 }
 
                 // line: beg->end
-                if (data->RegExp.SetLine(beg, end))
-                {
-                    int foundLen, start = 0;
-
-                GREP_REGEXP_NEXT:
-
-                    int found = data->RegExp.SearchForward(start, foundLen);
-                    if (found != -1)
-                    {
-                        if (data->WholeWords)
-                        {
-                            if ((found == 0 || *(beg + found - 1) != '_' && IsNotAlphaNorNum[*(beg + found - 1)]) &&
-                                (found + foundLen == (end - beg) ||
-                                 *(beg + found + foundLen) != '_' && IsNotAlphaNorNum[*(beg + found + foundLen)]))
-                            {
-                                ok = TRUE; // found
-                                break;
-                            }
-                            start = found + 1;
-                            if (start < end - beg)
-                                goto GREP_REGEXP_NEXT;
-                        }
-                        else
-                        {
-                            ok = TRUE; // found
-                            break;
-                        }
-                    }
-                }
-                else
-                {
-                    FIND_LOG_ITEM log;
-                    log.Flags = FLI_ERROR;
-                    log.Text = data->RegExp.GetLastErrorText();
-                    log.Path = NULL;
-                    SendMessage(data->HWindow, WM_USER_ADDLOG, (WPARAM)&log, 0);
+                int res = GrepRegExpLine(data, data->RegExp, beg, end, FALSE);
+                if (res == 0 && data->UseRegExpUtf8) // try the UTF-8 form of the regular expression
+                    res = GrepRegExpLine(data, data->RegExpUtf8, beg, end, TRUE);
+                if (res == -1)
                     return FALSE; // do not search this file further
+                if (res == 1)
+                {
+                    ok = TRUE; // found
+                    break;
                 }
 
                 beg = nextBeg;
@@ -1300,41 +1387,50 @@ BOOL TestFileContentAux(BOOL& ok, CQuadWord& fileOffset, const CQuadWord& totalS
         }
         else
         {
-            int off = 0;
-            while (1)
+            int maxLength = data->SearchData.GetLength(); // the longest pattern (overlap of the file views)
+            // pattern 0 = the text as typed (ANSI), the following ones = its UTF-8 forms
+            for (int pattern = 0; !ok && !data->StopSearch && pattern <= data->SearchDataUtf8Count; pattern++)
             {
-                off = SearchForward(data, txt, viewSize, off);
-                if (off != -1)
+                CSearchData* searchData = pattern == 0 ? &data->SearchData : &data->SearchDataUtf8[pattern - 1];
+                BOOL utf8 = pattern > 0;
+                int length = searchData->GetLength();
+                if (length > maxLength)
+                    maxLength = length;
+                int off = 0;
+                while (1)
                 {
-                    if (data->WholeWords)
+                    off = SearchForward(data, searchData, txt, viewSize, off);
+                    if (off != -1)
                     {
-                        if ((fileOffset + CQuadWord(off, 0) == CQuadWord(0, 0) ||                                        // beginning of the file
-                             off > 0 && txt[off - 1] != '_' && IsNotAlphaNorNum[txt[off - 1]]) &&                        // not at the start of the buffer and no letter or digit before the pattern
-                            (fileOffset + CQuadWord(off, 0) + CQuadWord(data->SearchData.GetLength(), 0) >= totalSize || // end of the file
-                             (DWORD)(off + data->SearchData.GetLength()) < viewSize &&                                   // not at the end of the buffer
-                                 txt[off + data->SearchData.GetLength()] != '_' &&
-                                 IsNotAlphaNorNum[txt[off + data->SearchData.GetLength()]])) // no letter or digit after the pattern
+                        if (data->WholeWords)
+                        {
+                            if ((fileOffset + CQuadWord(off, 0) == CQuadWord(0, 0) ||                     // beginning of the file
+                                 off > 0 && IsGrepWordBoundary(txt[off - 1], utf8)) &&                    // not at the start of the buffer and no letter or digit before the pattern
+                                (fileOffset + CQuadWord(off, 0) + CQuadWord(length, 0) >= totalSize ||    // end of the file
+                                 (DWORD)(off + length) < viewSize &&                                      // not at the end of the buffer
+                                     IsGrepWordBoundary(txt[off + length], utf8)))                        // no letter or digit after the pattern
+                            {
+                                ok = TRUE; // found
+                                break;
+                            }
+                            off++;
+                        }
+                        else
                         {
                             ok = TRUE; // found
                             break;
                         }
-                        off++;
                     }
                     else
-                    {
-                        ok = TRUE; // found
-                        break;
-                    }
+                        break; // not found or terminated
                 }
-                else
-                    break; // not found or terminated
             }
             if (!ok && !data->StopSearch) // not found and not interrupted
             {
                 if (fileOffset + CQuadWord(viewSize, 0) < totalSize &&
-                    CQuadWord(data->SearchData.GetLength() + 1, 0) < CQuadWord(viewSize, 0))
+                    CQuadWord(maxLength + 1, 0) < CQuadWord(viewSize, 0))
                 {
-                    fileOffset = fileOffset + CQuadWord(viewSize, 0) - CQuadWord(data->SearchData.GetLength() + 1, 0);
+                    fileOffset = fileOffset + CQuadWord(viewSize, 0) - CQuadWord(maxLength + 1, 0);
                 }
                 else
                     fileOffset = totalSize; // the pattern cannot be in the file anymore
