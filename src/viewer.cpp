@@ -346,6 +346,17 @@ void CFindSetDialog::Transfer(CTransferInfo& ti)
             int len;
             if (view->GetFindText(buf, len))
             {
+                if (!HexMode && view->IsUtf8())
+                { // UTF-8 -> ANSI (the Find dialog works with ANSI text; characters outside the ANSI code page are lost)
+                    WCHAR* wide = Utf8ToWide(buf, len);
+                    if (wide != NULL)
+                    {
+                        len = WideCharToMultiByte(CP_ACP, 0, wide, -1, buf, FIND_TEXT_LEN, NULL, NULL);
+                        len = len > 0 ? len - 1 : 0;
+                        buf[len] = 0;
+                        free(wide);
+                    }
+                }
                 if (HexMode)
                 {
                     if (len * 3 > FIND_TEXT_LEN)
@@ -554,6 +565,8 @@ CViewerWindow::CViewerWindow(const char* fileName, CViewType type, const char* c
     CodeType = 0;
     CodeTables.Init(MainWindow->HWindow);
     UseCodeTable = FALSE;
+    Utf8 = FALSE;
+    HasUtf8Bom = FALSE;
     if (fileName == NULL)
         FileName = NULL; // error
     else
@@ -764,6 +777,32 @@ void MyTextOut(HDC hdc, int nXStart, int nYStart, LPCTSTR lpString, int cbString
         TextOut(hdc, nXStart, nYStart, lpString, cbString);
 }
 
+// UTF-8 mode: draws 'count' UTF-16 characters, each one into its own CharWidth wide cell (the grid of the
+// fixed-width font must be kept even for characters taken from another font by font linking)
+void MyTextOutW(HDC hdc, int nXStart, int nYStart, const WCHAR* lpString, int count)
+{
+    if (count > 2001)
+    {
+        count = 2001;
+        TRACE_E("MyTextOutW(): too long string! Truncating to 2001 characters!");
+    }
+    INT dx[2001];
+    for (int i = 0; i < count; i++)
+        dx[i] = CharWidth;
+    ExtTextOutW(hdc, nXStart, nYStart, 0, NULL, lpString, count, dx);
+}
+
+// UTF-8 mode: stores the decoded code point 'cp' into 'wline' (characters outside the BMP and invalid
+// code points are shown as U+FFFD; the viewer works with one UTF-16 unit per screen column)
+static void StoreUtf8Char(WCHAR* wline, __int64 col, DWORD cp, DWORD minCp)
+{
+    if (col < 0)
+        return; // the character is not visible
+    if (cp < minCp || cp > 0xFFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+        cp = 0xFFFD;
+    wline[col] = (WCHAR)cp;
+}
+
 void CViewerWindow::Paint(HDC dc)
 {
     CALL_STACK_MESSAGE1("CViewerWindow::Paint()");
@@ -800,7 +839,8 @@ void CViewerWindow::Paint(HDC dc)
         ViewSize = 0;
         int lines = Height / CharHeight + 1;
         int columns = (Width - BORDER_WIDTH) / CharWidth;
-        char line[2001]; // holds at most 2000 fully visible characters per line plus 1 partially visible character
+        char line[2001];   // holds at most 2000 fully visible characters per line plus 1 partially visible character
+        WCHAR wline[2001]; // UTF-8 mode: the same as 'line', decoded into UTF-16
         char* s;
         BOOL fatalErr = FALSE;
         if (columns <= 2000) // only if this limit is not exceeded
@@ -1103,7 +1143,11 @@ void CViewerWindow::Paint(HDC dc)
                     BOOL startSelDone = startSel <= lineOffset; // the selection start has already been drawn
                     BOOL endSelDone = endSel < lineOffset;      // the selection end has already been drawn
 
-                    __int64 tabSpaces = 0; // shift caused by tabs
+                    __int64 tabSpaces = 0; // shift caused by tabs (UTF-8: minus the continuation bytes, which have no width)
+                    int utf8Need = 0;      // UTF-8: number of continuation bytes still missing in the current character
+                    DWORD utf8Cp = 0;      // UTF-8: code point of the current character (being decoded)
+                    DWORD utf8MinCp = 0;   // UTF-8: minimal code point for the current sequence length (overlong encodings are invalid)
+                    __int64 utf8Col = -1;  // UTF-8: index of the current character in 'wline' (-1 = not visible)
                     EOL = FALSE;
                     lineEOLSize = 0;
                     while (len != 0)
@@ -1205,7 +1249,18 @@ void CViewerWindow::Paint(HDC dc)
                                         }
                                         tabSpaces += tab - 1;
                                         if (lineLen > OriginX - tab && endX > lineLen)
+                                        {
                                             memset(line + max(0, lineLen - OriginX), ' ', min(tab, (int)(endX - lineLen)));
+                                            if (Utf8)
+                                            {
+                                                WCHAR* w = wline + max(0, lineLen - OriginX);
+                                                WCHAR* wEnd = w + min(tab, (int)(endX - lineLen));
+                                                while (w < wEnd)
+                                                    *w++ = L' ';
+                                            }
+                                        }
+                                        if (utf8Need > 0) // incomplete UTF-8 sequence (U+FFFD is already shown)
+                                            utf8Need = 0;
 
                                         lineLen += tab - 1;
                                     }
@@ -1213,8 +1268,77 @@ void CViewerWindow::Paint(HDC dc)
                                     {
                                     COMMON_CHAR:
 
-                                        if (lineLen >= OriginX && lineLen < endX)
-                                            line[lineLen - OriginX] = *s2;
+                                        if (Utf8)
+                                        {
+                                            __int64 curOff = lineOffset + fullLineLen + (s2 - st);
+                                            if (IsZeroWidthByte(curOff, *s2))
+                                            { // continuation byte (or the BOM): it has no width, it completes the preceding character
+                                                if (!startSelDone && startSel <= curOff)
+                                                {
+                                                    startSelDone = TRUE;
+                                                    startSel += tabSpaces;
+                                                }
+                                                if (!endSelDone && endSel <= curOff)
+                                                {
+                                                    endSelDone = TRUE;
+                                                    endSel += tabSpaces;
+                                                }
+                                                tabSpaces--;
+                                                if (curOff == 0) // BOM: skip its continuation bytes
+                                                {
+                                                    utf8Need = 2;
+                                                    utf8Col = -1;
+                                                }
+                                                else
+                                                {
+                                                    if (utf8Need > 0)
+                                                    {
+                                                        utf8Cp = (utf8Cp << 6) | (*s2 & 0x3F);
+                                                        if (--utf8Need == 0)
+                                                            StoreUtf8Char(wline, utf8Col, utf8Cp, utf8MinCp);
+                                                    }
+                                                    // else: unexpected continuation byte, the preceding character already shows U+FFFD or it is ignored
+                                                }
+                                                s2++;
+                                                continue; // no wrapping inside a character and the line length (in characters) does not change
+                                            }
+                                            utf8Need = 0; // a possibly incomplete preceding sequence stays shown as U+FFFD
+                                            utf8Col = (lineLen >= OriginX && lineLen < endX) ? lineLen - OriginX : -1;
+                                            unsigned char c = *s2;
+                                            if (c < 0x80)
+                                            {
+                                                if (utf8Col >= 0)
+                                                    wline[utf8Col] = c;
+                                            }
+                                            else
+                                            {
+                                                if (c >= 0xC2 && c <= 0xDF)
+                                                {
+                                                    utf8Need = 1;
+                                                    utf8Cp = c & 0x1F;
+                                                    utf8MinCp = 0x80;
+                                                }
+                                                else if (c >= 0xE0 && c <= 0xEF)
+                                                {
+                                                    utf8Need = 2;
+                                                    utf8Cp = c & 0x0F;
+                                                    utf8MinCp = 0x800;
+                                                }
+                                                else if (c >= 0xF0 && c <= 0xF4)
+                                                {
+                                                    utf8Need = 3;
+                                                    utf8Cp = c & 0x07;
+                                                    utf8MinCp = 0x10000;
+                                                }
+                                                if (utf8Col >= 0)
+                                                    wline[utf8Col] = 0xFFFD; // until the sequence is complete (or for an invalid byte)
+                                            }
+                                        }
+                                        else
+                                        {
+                                            if (lineLen >= OriginX && lineLen < endX)
+                                                line[lineLen - OriginX] = *s2;
+                                        }
                                     }
                                 }
                             }
@@ -1375,19 +1499,32 @@ void CViewerWindow::Paint(HDC dc)
                             if (lineLen > OriginX)
                             { // output text to Bitmap.HMemDC
                                 if (u3 > 0)
-                                    MyTextOut(Bitmap.HMemDC, (int)((u1 + u2) * CharWidth), 0, line + u1 + u2, (int)u3);
+                                {
+                                    if (Utf8)
+                                        MyTextOutW(Bitmap.HMemDC, (int)((u1 + u2) * CharWidth), 0, wline + u1 + u2, (int)u3);
+                                    else
+                                        MyTextOut(Bitmap.HMemDC, (int)((u1 + u2) * CharWidth), 0, line + u1 + u2, (int)u3);
+                                }
                                 if (u2 > 0)
                                 {
                                     SetBkColor(Bitmap.HMemDC, GetCOLORREF(ViewerColors[VIEWER_BK_SELECTED]));
                                     SetTextColor(Bitmap.HMemDC, GetCOLORREF(ViewerColors[VIEWER_FG_SELECTED]));
                                     SetBkMode(Bitmap.HMemDC, OPAQUE);
-                                    MyTextOut(Bitmap.HMemDC, (int)(u1 * CharWidth), 0, line + u1, (int)u2);
+                                    if (Utf8)
+                                        MyTextOutW(Bitmap.HMemDC, (int)(u1 * CharWidth), 0, wline + u1, (int)u2);
+                                    else
+                                        MyTextOut(Bitmap.HMemDC, (int)(u1 * CharWidth), 0, line + u1, (int)u2);
                                     SetBkMode(Bitmap.HMemDC, TRANSPARENT);
                                     SetTextColor(Bitmap.HMemDC, GetCOLORREF(ViewerColors[VIEWER_FG_NORMAL]));
                                     SetBkColor(Bitmap.HMemDC, GetCOLORREF(ViewerColors[VIEWER_BK_NORMAL]));
                                 }
                                 if (u1 > 0)
-                                    MyTextOut(Bitmap.HMemDC, 0, 0, line, (int)u1);
+                                {
+                                    if (Utf8)
+                                        MyTextOutW(Bitmap.HMemDC, 0, 0, wline, (int)u1);
+                                    else
+                                        MyTextOut(Bitmap.HMemDC, 0, 0, line, (int)u1);
+                                }
                             }
 
                             // bitblt the entire row to the screen
