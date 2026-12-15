@@ -13,6 +13,21 @@
 #define TEXT_MAX_LINE_LEN 10000              // when a line is longer we ask about switching to hex mode; must be <= FIND_LINE_LEN
 #define RECOGNIZE_FILE_TYPE_BUFFER_LEN 10000 // how many characters from the start of the file to use to recognize the file type (RecognizeFileType())
 
+#define VIEWER_UTF8_CODING_NAME "UTF-8" // name of the UTF-8 coding (menu item, DefaultConvert in the configuration)
+
+// returns TRUE if the data 's' (of length 'len') look like UTF-8 text: either they start with
+// the UTF-8 BOM, or they contain at least one valid multi-byte sequence, no invalid sequence
+// and no null byte (a sequence cut off at the end of the data is tolerated)
+BOOL LooksLikeUtf8(const unsigned char* s, int len);
+
+// converts UTF-8 text 's' of length 'len' (a leading BOM is skipped) to a null-terminated UTF-16 string
+// allocated by malloc(); returns NULL on error
+WCHAR* Utf8ToWide(const char* text, int len);
+
+// converts the null-terminated UTF-8 text in 'h' to ANSI (CP_ACP) in a newly allocated HGLOBAL;
+// 'h' is always freed; returns NULL on error
+HGLOBAL ConvertUtf8HGlobalToAnsi(HGLOBAL h);
+
 #define VIEWER_HISTORY_SIZE 30 // number of remembered strings
 
 // menu positions - redo when the menu changes!
@@ -132,9 +147,14 @@ public:
             return;
         else
         {
+            // UTF-8: the text from the dialog is ANSI, the file contains UTF-8 -> search for UTF-8 bytes
+            char utf8Text[3 * FIND_TEXT_LEN];
+            int utf8Len = -1;
+            if (Utf8 && (FindDialog.Regular || !FindDialog.HexMode))
+                utf8Len = AnsiToUtf8(FindDialog.Text, utf8Text, 3 * FIND_TEXT_LEN);
             if (FindDialog.Regular)
             {
-                RegExp.Set(FindDialog.Text, 0);
+                RegExp.Set(utf8Len >= 0 ? utf8Text : FindDialog.Text, 0);
             }
             else
             {
@@ -146,7 +166,12 @@ public:
                     SearchData.Set(hex, len, 0);
                 }
                 else
-                    SearchData.Set(FindDialog.Text, 0);
+                {
+                    if (utf8Len >= 0)
+                        SearchData.Set(utf8Text, utf8Len, 0);
+                    else
+                        SearchData.Set(FindDialog.Text, 0);
+                }
             }
         }
     }
@@ -160,6 +185,9 @@ public:
     // FIND_TEXT_LEN bytes; returns TRUE if the buffer is filled (a block exists, etc.); returns the number
     // of written characters without the null terminator into 'len'
     BOOL GetFindText(char* buf, int& len);
+
+    // TRUE if the text is displayed as UTF-8 (see Utf8)
+    BOOL IsUtf8() { return Utf8; }
 
 protected:
     void FatalFileErrorOccured(DWORD repeatCmd = -1); // called when a file error occurs (viewer refresh/clear is required)
@@ -288,6 +316,42 @@ protected:
     // WARNING: CodeTables.Valid(c) must return TRUE
     void SetCodeType(int c);
 
+    // switch the UTF-8 display mode on/off (with UTF-8 on, no conversion table is used);
+    // invalidates the buffer and updates the window caption
+    void SetUtf8(BOOL utf8);
+
+    // UTF-8: TRUE if the byte 'b' at file offset 'off' does not occupy a column on screen
+    // (UTF-8 continuation bytes and the UTF-8 BOM at the beginning of the file); always FALSE
+    // outside of UTF-8 mode
+    BOOL IsZeroWidthByte(__int64 off, unsigned char b)
+    {
+        return Utf8 && ((b & 0xC0) == 0x80 || (off == 0 && HasUtf8Bom));
+    }
+
+    // move the file offset 'off' by one displayed character forward ('forward' TRUE) or backward;
+    // outside of UTF-8 mode this is +1/-1 byte; in UTF-8 mode continuation bytes are skipped;
+    // the result never goes beyond 'limit' (backward: the lower limit, forward: the upper limit)
+    __int64 StepChar(__int64 off, BOOL forward, __int64 limit);
+
+    // UTF-8 only: walks the bytes from 'begin' to 'end' (both on character boundaries) and simulates
+    // the layout that Paint() uses for a row 'columns' characters wide ('columns' <= 0 = no wrapping);
+    // returns in 'wrapOff' the offset where the row wraps; if it does not wrap before 'end', 'wrapOff'
+    // is 'end' + the number of still free columns (mimics the arithmetic used for single-byte encodings);
+    // returns in 'charLen' the number of displayed characters (tabs expanded) between 'begin' and
+    // min('wrapOff', 'end'); if a read error occurs, fatalErr == TRUE and FALSE is returned
+    BOOL Utf8MeasureRow(__int64 begin, __int64 end, int columns, __int64& wrapOff, __int64& charLen,
+                        BOOL& fatalErr);
+
+    // UTF-8 helper for the find functions: converts 'text' (ANSI, as typed in the Find dialog)
+    // to UTF-8 into 'buf' (size 'bufSize'); returns the length of the result (without the null terminator)
+    static int AnsiToUtf8(const char* text, char* buf, int bufSize);
+
+    // returns TRUE if the text word character (used when selecting a word by double click)
+    BOOL IsWordChar(unsigned char c)
+    {
+        return c == '_' || IsCharAlphaNumeric(c) || (Utf8 && c >= 0x80);
+    }
+
     BOOL CreateViewerBrushs();
     void ReleaseViewerBrushs();
     void SetViewerFont();
@@ -370,6 +434,9 @@ protected:
     int CodeType;        // numeric encoding identifier; CodeTables memory for this viewer window
     BOOL UseCodeTable;   // should CodeTable be used for recoding?
     char CodeTable[256]; // code table
+
+    BOOL Utf8;       // TRUE = the text is decoded as UTF-8 (CodeType is 0 and UseCodeTable is FALSE then)
+    BOOL HasUtf8Bom; // TRUE = the file starts with the UTF-8 BOM (EF BB BF); valid after FileChanged()
 
     char CurrentDir[MAX_PATH]; // path for the open dialog
 

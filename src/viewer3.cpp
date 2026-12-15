@@ -36,7 +36,9 @@ void CViewerWindow::SetViewerCaption()
         if (caption[0] != 0)
             strcat(caption, " - ");
         strcat(caption, LoadStr(IDS_VIEWERTITLE));
-        if (CodeType > 0)
+        if (Utf8)
+            sprintf(caption + strlen(caption), " - [%s]", VIEWER_UTF8_CODING_NAME);
+        else if (CodeType > 0)
         {
             char codeName[200];
             CodeTables.GetCodeName(CodeType, codeName, 200);
@@ -58,6 +60,12 @@ void CViewerWindow::SetViewerCaption()
 
 void CViewerWindow::SetCodeType(int c)
 {
+    if (Utf8)
+    {
+        Utf8 = FALSE;
+        HasUtf8Bom = FALSE;
+        InitFindDialog(FindDialog); // the search pattern is no longer converted to UTF-8
+    }
     CodeType = c;
     UseCodeTable = CodeTables.GetCode(CodeTable, CodeType);
 
@@ -1504,7 +1512,25 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                     // if (startSel == -1) startSel = 0; // cannot happen (-1 can only occur when both are -1, and we do not get here)
                     __int64 endSel = max(StartSelection, EndSelection);
                     // if (endSel == -1) endSel = 0; // cannot happen (-1 can only be both at once and we do not get here)
-                    if (fatalErr || !CopyHTextToClipboard(h, (int)(endSel - startSel)))
+                    if (Utf8 && !fatalErr) // UTF-8: put the text to the clipboard as Unicode
+                    {
+                        BOOL ok = FALSE;
+                        char* text = (char*)HANDLES(GlobalLock(h));
+                        if (text != NULL)
+                        {
+                            WCHAR* wide = Utf8ToWide(text, (int)(endSel - startSel));
+                            HANDLES(GlobalUnlock(h));
+                            if (wide != NULL)
+                            {
+                                ok = CopyTextToClipboardW(wide);
+                                free(wide);
+                            }
+                        }
+                        NOHANDLES(GlobalFree(h));
+                        if (!ok)
+                            TRACE_E("CM_COPYTOCLIP: unable to copy UTF-8 text to clipboard");
+                    }
+                    else if (fatalErr || !CopyHTextToClipboard(h, (int)(endSel - startSel)))
                         NOHANDLES(GlobalFree(h));
                 }
                 if (fatalErr)
@@ -1818,7 +1844,9 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
         case CM_SETDEFAULT_CODING:
         {
             CodePageAutoSelect = FALSE;
-            if (!CodeTables.GetCodeName(CodeType, DefaultConvert, 200))
+            if (Utf8)
+                strcpy(DefaultConvert, VIEWER_UTF8_CODING_NAME);
+            else if (!CodeTables.GetCodeName(CodeType, DefaultConvert, 200))
                 DefaultConvert[0] = 0;
             return 0;
         }
@@ -1864,26 +1892,48 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
         {
             if (MouseDrag)
                 return 0;
-            CodeTables.Next(CodeType);
-            PostMessage(HWindow, WM_COMMAND, CM_CODING_MIN + CodeType, 0);
+            // order of the codings: None, UTF-8, conversion tables
+            if (!Utf8 && CodeType == 0)
+            {
+                PostMessage(HWindow, WM_COMMAND, CM_CODING_UTF8, 0);
+                return 0;
+            }
+            int c = Utf8 ? 0 : CodeType;
+            CodeTables.Next(c);
+            PostMessage(HWindow, WM_COMMAND, CM_CODING_MIN + c, 0);
             return 0;
         }
 
         case CM_PREVCODING:
         {
-            CodeTables.Previous(CodeType);
             if (MouseDrag)
                 return 0;
-            PostMessage(HWindow, WM_COMMAND, CM_CODING_MIN + CodeType, 0);
+            // order of the codings: None, UTF-8, conversion tables
+            if (Utf8)
+            {
+                PostMessage(HWindow, WM_COMMAND, CM_CODING_MIN, 0); // None
+                return 0;
+            }
+            int c = CodeType;
+            CodeTables.Previous(c);
+            if (CodeType != 0 && c == 0) // from the first conversion table we go to UTF-8
+                PostMessage(HWindow, WM_COMMAND, CM_CODING_UTF8, 0);
+            else
+                PostMessage(HWindow, WM_COMMAND, CM_CODING_MIN + c, 0);
             return 0;
         }
 
+        case CM_CODING_UTF8:
         default:
         {
+            BOOL utf8 = LOWORD(wParam) == CM_CODING_UTF8;
             int c = LOWORD(wParam) - CM_CODING_MIN;
-            if (!MouseDrag && CodeTables.Valid(c))
+            if (!MouseDrag && (utf8 || CodeTables.Valid(c)))
             {
-                SetCodeType(c);
+                if (utf8)
+                    SetUtf8(TRUE);
+                else
+                    SetCodeType(c);
                 BOOL fatalErr = FALSE;
                 __int64 newSeekY = FindBegin(SeekY, fatalErr);
                 if (fatalErr)
@@ -2186,7 +2236,7 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                         if (LOWORD(wParam) == CM_EXTSEL_HOME)
                             EndSelection = LineOffset[3 * endSelLineIndex]; // jump to the beginning
                         else
-                            EndSelection--; // move within the line
+                            EndSelection = StepChar(EndSelection, FALSE, LineOffset[3 * endSelLineIndex]); // move within the line
 
                         // wrap mode: handle the end of a forward block at the end of the previous wrapped line specially
                         // (the offset matches the beginning of this line)
@@ -2224,7 +2274,7 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                             // artificially (the upper line is wrapped = we can move one character left on it),
                             // it must be a backward block; otherwise the block would end at the end of the previous line
                             if (WrapText && newEndSel == EndSelection && newEndSel > 0)
-                                newEndSel--; // should always be > 0
+                                newEndSel = StepChar(newEndSel, FALSE, 0); // should always be > 0
                             EndSelection = newEndSel;
 
                             if (!GetXFromOffsetInText(&curX, EndSelection, endSelLineIndex - 1))
@@ -2254,7 +2304,7 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                                 // artificially (the top line is wrapped = we can move one character left on it),
                                 // it must be a backward block; otherwise the block would end at the end of the previous line
                                 if (WrapText && newEndSel == EndSelection && newEndSel > 0)
-                                    newEndSel--; // should always be > 0
+                                    newEndSel = StepChar(newEndSel, FALSE, 0); // should always be > 0
                                 EndSelection = newEndSel;
                             }
 
@@ -2289,7 +2339,7 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                         if (LOWORD(wParam) == CM_EXTSEL_END)
                             EndSelection = LineOffset[3 * endSelLineIndex + 1];
                         else
-                            EndSelection++; // move within the line
+                            EndSelection = StepChar(EndSelection, TRUE, LineOffset[3 * endSelLineIndex + 1]); // move within the line
 
                         // wrap mode: handle the end of a backward block at the start of the next wrapped line specially
                         // (the offset matches the end of this line)
@@ -2330,7 +2380,7 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                             // it must be a forward block or else the block would end at the beginning of the next line
                             if (WrapText && newEndSel == EndSelection && newEndSel < LineOffset[3 * (endSelLineIndex + 1) + 1])
                             {
-                                newEndSel++; // should always be < LineOffset[3 * (endSelLineIndex + 1) + 1]
+                                newEndSel = StepChar(newEndSel, TRUE, LineOffset[3 * (endSelLineIndex + 1) + 1]); // should always be < LineOffset[3 * (endSelLineIndex + 1) + 1]
                                 maxRow++;
                             }
                             EndSelection = newEndSel;
@@ -2533,7 +2583,7 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
 
                 if (!wholeLine) // looking for the beginning of a word
                 {
-                    while (s > end && (IsCharAlphaNumeric(*s) || *s == '_'))
+                    while (s > end && IsWordChar(*s))
                         s--;
                 }
                 else // looking for the beginning of a line
@@ -2594,7 +2644,7 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
 
                 if (!wholeLine) // looking for the end of a word
                 {
-                    while (s < end && (IsCharAlphaNumeric(*s) || *s == '_'))
+                    while (s < end && IsWordChar(*s))
                         s++;
                 }
                 else // looking for the end of a line
@@ -2723,6 +2773,8 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                     GetCursorPos(&p1);
 
                     HGLOBAL h = GetSelectedText(fatalErr);
+                    if (!fatalErr && h != NULL && Utf8)
+                        h = ConvertUtf8HGlobalToAnsi(h); // drag&drop offers CF_TEXT only
                     if (!fatalErr && h != NULL)
                     {
                         CImpIDropSource* dropSource = new CImpIDropSource(FALSE);
@@ -3170,9 +3222,14 @@ CViewerWindow::WindowProc(UINT uMsg, WPARAM wParam, LPARAM lParam)
                 else
                 {
                     // if auto-select is off, one item must be the default
-                    int defCodeType;
-                    CodeTables.GetCodeType(DefaultConvert, defCodeType);
-                    SetMenuDefaultItem(subMenu, CM_CODING_MIN + defCodeType, FALSE);
+                    if (StrICmp(DefaultConvert, VIEWER_UTF8_CODING_NAME) == 0)
+                        SetMenuDefaultItem(subMenu, CM_CODING_UTF8, FALSE);
+                    else
+                    {
+                        int defCodeType;
+                        CodeTables.GetCodeType(DefaultConvert, defCodeType);
+                        SetMenuDefaultItem(subMenu, CM_CODING_MIN + defCodeType, FALSE);
+                    }
                 }
 
                 if (firstTime)
@@ -3210,6 +3267,17 @@ MENU_TEMPLATE_ITEM ViewerCodingMenu[] =
                     InsertMenuItem(subMenu, 1, TRUE, &mi);
                     count++;
 
+                    // UTF-8 right after "None" (index 2); it is not a conversion table, the viewer decodes it itself
+                    mi.fMask = MIIM_TYPE | MIIM_ID;
+                    mi.fType = MFT_STRING | MFT_RADIOCHECK;
+                    mi.wID = CM_CODING_UTF8;
+                    mi.dwTypeData = (char*)"UTF-&8";
+                    InsertMenuItem(subMenu, 3, TRUE, &mi);
+                    count++;
+
+                    mi.fMask = MIIM_TYPE;
+                    mi.fType = MFT_SEPARATOR;
+
                     // separator at the bottom
                     InsertMenuItem(subMenu, count++, TRUE, &mi);
 
@@ -3231,6 +3299,9 @@ MENU_TEMPLATE_ITEM ViewerCodingMenu[] =
                 }
 
                 CheckMenuItem(subMenu, CM_RECOGNIZE_CODEPAGE, MF_BYCOMMAND | (CodePageAutoSelect ? MF_CHECKED : MF_UNCHECKED));
+                if (Utf8) // InitMenu() has checked "None" (CodeType is 0)
+                    CheckMenuItem(subMenu, CM_CODING_MIN, MF_BYCOMMAND | MF_UNCHECKED);
+                CheckMenuItem(subMenu, CM_CODING_UTF8, MF_BYCOMMAND | (Utf8 ? MF_CHECKED : MF_UNCHECKED));
             }
             subMenu = GetSubMenu(main, OPTIONS_MENU_INDEX);
             if (subMenu != NULL)

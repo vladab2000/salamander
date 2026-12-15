@@ -2026,6 +2026,7 @@ void CFindDialog::StartSearch(WORD command)
                                                               (Data.CaseSensitive ? sfCaseSensitive : 0)));
             GrepData.Grep = GrepData.SearchData.IsGood();
         }
+        SetGrepUtf8Patterns(GrepData, Data.GrepText, Data.RegularExpresions, Data.HexMode, Data.CaseSensitive);
     }
     SetFocus(FoundFilesListView->HWindow);
 

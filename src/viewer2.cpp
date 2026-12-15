@@ -697,6 +697,8 @@ void CViewerWindow::OpenFile(const char* file, const char* caption, BOOL wholeCa
     ForceTextMode = FALSE;
     CodeType = 0;
     UseCodeTable = FALSE;
+    Utf8 = FALSE;
+    HasUtf8Bom = FALSE;
     BOOL fatalErr = FALSE;
     FileChanged(NULL, FALSE, fatalErr, TRUE);
     if (fatalErr)
@@ -862,6 +864,10 @@ void CViewerWindow::FileChanged(HANDLE file, BOOL testOnlyFileSize, BOOL& fatalE
                             EnablePaint = FALSE;
                             RecognizeFileType(HWindow, recBuf, recLen, FALSE, &isText, codePage);
                             EnablePaint = oldEnablePaint;
+                            // UTF-8 is not covered by RecognizeFileType (it works with single-byte encodings only)
+                            BOOL isUtf8 = LooksLikeUtf8((const unsigned char*)recBuf, recLen);
+                            if (isUtf8)
+                                isText = TRUE; // valid UTF-8 with multi-byte sequences and without null bytes = text
                             if (defViewMode == 0)
                             {
                                 if (isText)
@@ -873,13 +879,19 @@ void CViewerWindow::FileChanged(HANDLE file, BOOL testOnlyFileSize, BOOL& fatalE
                             {
                                 if (isText && defViewMode != 2)
                                 {
-                                    int c = CodeTables.GetConversionToWinCodePage(codePage);
-                                    if (CodeTables.Valid(c))
-                                        SetCodeType(c);
-                                    else // "none" conversion
+                                    if (isUtf8)
+                                        SetUtf8(TRUE);
+                                    else
                                     {
-                                        CodeType = 0;
-                                        UseCodeTable = FALSE;
+                                        int c = CodeTables.GetConversionToWinCodePage(codePage);
+                                        if (CodeTables.Valid(c))
+                                            SetCodeType(c);
+                                        else // "none" conversion
+                                        {
+                                            CodeType = 0;
+                                            UseCodeTable = FALSE;
+                                            Utf8 = FALSE;
+                                        }
                                     }
                                 }
                             }
@@ -892,19 +904,32 @@ void CViewerWindow::FileChanged(HANDLE file, BOOL testOnlyFileSize, BOOL& fatalE
                         if (!CodePageAutoSelect)
                         {
                             int defCodeType;
-                            if (!CodeTables.GetCodeType(DefaultConvert, defCodeType))
-                                defCodeType = 0;
-                            if (CodeTables.Valid(defCodeType))
-                                SetCodeType(defCodeType);
-                            else // "none" conversion
+                            if (StrICmp(DefaultConvert, VIEWER_UTF8_CODING_NAME) == 0)
+                                SetUtf8(TRUE);
+                            else
                             {
-                                CodeType = 0;
-                                UseCodeTable = FALSE;
+                                if (!CodeTables.GetCodeType(DefaultConvert, defCodeType))
+                                    defCodeType = 0;
+                                if (CodeTables.Valid(defCodeType))
+                                    SetCodeType(defCodeType);
+                                else // "none" conversion
+                                {
+                                    CodeType = 0;
+                                    UseCodeTable = FALSE;
+                                    Utf8 = FALSE;
+                                }
                             }
                         }
                     }
                 }
 
+                if (!fatalErr)
+                {
+                    // UTF-8 BOM test (only raw data is usable: in UTF-8 mode no conversion table is used)
+                    HasUtf8Bom = FALSE;
+                    if (Utf8 && Prepare(NULL, 0, 3, fatalErr) == 3 && !fatalErr)
+                        HasUtf8Bom = Buffer[0 - Seek] == 0xEF && Buffer[1 - Seek] == 0xBB && Buffer[2 - Seek] == 0xBF;
+                }
                 if (!fatalErr)
                 {
                     HeightChanged(fatalErr);
@@ -1212,19 +1237,31 @@ BOOL CViewerWindow::FindPreviousEOL(HANDLE* hFile, __int64 seek, __int64 minSeek
         __int64 originalLineBegin = lineBegin;
         while (1)
         {
-            __int64 tabAdd = 0; // how many spaces the tabs add
-            while (tabsCount > 0 && tabs[tabsCount - 1] + tabAdd < lineBegin + columns)
+            __int64 tabAdd = 0;     // how many spaces the tabs add
+            __int64 rowEnd = 0;     // offset where this (wrapped) row ends = where the next row starts
+            __int64 rowCharLen = 0; // UTF-8 only: number of displayed characters from 'lineBegin' to min(rowEnd, seek)
+            if (Utf8)
             {
-                int tab = (int)(Configuration.TabSize - ((tabs[tabsCount - 1] + tabAdd - lineBegin) % Configuration.TabSize));
-                if (tabs[tabsCount - 1] + tabAdd + tab > lineBegin + columns)
-                {
-                    tab = (int)(lineBegin + columns - tabs[tabsCount - 1] - tabAdd);
-                }
-                tabAdd += tab - 1;
-                tabsCount--;
+                // UTF-8 characters have variable length in bytes, so the row end must be found by walking the text
+                if (!Utf8MeasureRow(lineBegin, seek, columns, rowEnd, rowCharLen, fatalErr))
+                    break;
             }
-            if ((takeLineBegin && lineBegin + columns - tabAdd > seek) || // treat "seek" as the character offset within the line (at line boundaries it acts as the start of the line)
-                (!takeLineBegin && lineBegin + columns - tabAdd >= seek)) // treat "seek" as the end-of-line offset (at line boundaries, it acts as the end of the line)
+            else
+            {
+                while (tabsCount > 0 && tabs[tabsCount - 1] + tabAdd < lineBegin + columns)
+                {
+                    int tab = (int)(Configuration.TabSize - ((tabs[tabsCount - 1] + tabAdd - lineBegin) % Configuration.TabSize));
+                    if (tabs[tabsCount - 1] + tabAdd + tab > lineBegin + columns)
+                    {
+                        tab = (int)(lineBegin + columns - tabs[tabsCount - 1] - tabAdd);
+                    }
+                    tabAdd += tab - 1;
+                    tabsCount--;
+                }
+                rowEnd = lineBegin + columns - tabAdd;
+            }
+            if ((takeLineBegin && rowEnd > seek) || // treat "seek" as the character offset within the line (at line boundaries it acts as the start of the line)
+                (!takeLineBegin && rowEnd >= seek)) // treat "seek" as the end-of-line offset (at line boundaries, it acts as the end of the line)
             {
                 if (takeLineBegin && addLineIfSeekIsWrap && originalLineBegin < lineBegin && lineBegin == seek)
                 {
@@ -1236,7 +1273,7 @@ BOOL CViewerWindow::FindPreviousEOL(HANDLE* hFile, __int64 seek, __int64 minSeek
                 }
                 if (!takeLineBegin && firstLineCharLen != NULL) // "seek" is the end of the line, calculate its length
                 {
-                    *firstLineCharLen = seek - lineBegin + tabAdd;
+                    *firstLineCharLen = Utf8 ? rowCharLen : seek - lineBegin + tabAdd;
                     firstLineCharLen = NULL; // we have what we wanted, no further adjustments (that would involve lengths of previous lines)
                 }
                 if (firstLineEndOff != NULL)
@@ -1261,12 +1298,19 @@ BOOL CViewerWindow::FindPreviousEOL(HANDLE* hFile, __int64 seek, __int64 minSeek
                 }
                 break;
             }
-            lineBegin += columns - tabAdd; // adjust the offset
+            lineBegin = rowEnd; // adjust the offset
         }
     }
     else
     {
-        if (!fatalErr && !takeLineBegin && firstLineCharLen != NULL)
+        if (!fatalErr && !takeLineBegin && firstLineCharLen != NULL && Utf8)
+        {
+            __int64 rowEnd = 0;
+            __int64 charLen = 0;
+            if (Utf8MeasureRow(lineBegin, seek, 0, rowEnd, charLen, fatalErr))
+                *firstLineCharLen = charLen;
+        }
+        else if (!fatalErr && !takeLineBegin && firstLineCharLen != NULL)
         {
             __int64 tabAdd = 0; // how many spaces the tabs add
             int tabsCount = tabs.Count;
@@ -1372,6 +1416,239 @@ void CViewerWindow::ChangeType(CViewType type)
     UpdateWindow(HWindow); // so ViewSize is calculated for the next PageDown
 }
 
+BOOL LooksLikeUtf8(const unsigned char* s, int len)
+{
+    if (len >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF)
+        return TRUE; // UTF-8 BOM
+    const unsigned char* end = s + len;
+    BOOL multiByte = FALSE;
+    while (s < end)
+    {
+        unsigned char c = *s++;
+        if (c < 0x80)
+        {
+            if (c == 0)
+                return FALSE; // null bytes are not expected in UTF-8 text (UTF-16 or a binary file)
+            continue;
+        }
+        int need;
+        DWORD cp;
+        DWORD minCp;
+        if (c >= 0xC2 && c <= 0xDF)
+        {
+            need = 1;
+            cp = c & 0x1F;
+            minCp = 0x80;
+        }
+        else if (c >= 0xE0 && c <= 0xEF)
+        {
+            need = 2;
+            cp = c & 0x0F;
+            minCp = 0x800;
+        }
+        else if (c >= 0xF0 && c <= 0xF4)
+        {
+            need = 3;
+            cp = c & 0x07;
+            minCp = 0x10000;
+        }
+        else
+            return FALSE; // invalid lead byte
+        while (need > 0)
+        {
+            if (s >= end)
+                return multiByte; // the sequence is cut off by the end of the sample buffer; decide by the preceding data
+            if ((*s & 0xC0) != 0x80)
+                return FALSE; // missing continuation byte
+            cp = (cp << 6) | (*s++ & 0x3F);
+            need--;
+        }
+        if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return FALSE; // overlong encoding, out of range or a surrogate
+        multiByte = TRUE;
+    }
+    return multiByte; // pure ASCII is not reported as UTF-8 (any encoding fits)
+}
+
+void CViewerWindow::SetUtf8(BOOL utf8)
+{
+    if (utf8)
+    {
+        CodeType = 0;
+        UseCodeTable = FALSE;
+    }
+    Utf8 = utf8;
+
+    // invalidate the buffer
+    Seek = 0;
+    Loaded = 0;
+
+    HasUtf8Bom = FALSE; // FileChanged() determines it again (the file may change in the meantime)
+    if (Utf8 && FileName != NULL)
+    {
+        BOOL fatalErr = FALSE; // a read error shows up again during the following reading/painting
+        if (Prepare(NULL, 0, 3, fatalErr) == 3 && !fatalErr)
+            HasUtf8Bom = Buffer[0 - Seek] == 0xEF && Buffer[1 - Seek] == 0xBB && Buffer[2 - Seek] == 0xBF;
+    }
+
+    // the search pattern depends on the encoding (UTF-8 = the pattern is converted to UTF-8)
+    InitFindDialog(FindDialog);
+
+    SetViewerCaption();
+}
+
+__int64 CViewerWindow::StepChar(__int64 off, BOOL forward, __int64 limit)
+{
+    if (forward)
+    {
+        if (off >= limit)
+            return limit;
+        off++;
+        if (Utf8)
+        {
+            BOOL fatalErr = FALSE;
+            while (off < limit && Prepare(NULL, off, 1, fatalErr) == 1 && !fatalErr &&
+                   IsZeroWidthByte(off, Buffer[off - Seek]))
+            {
+                off++;
+            }
+        }
+    }
+    else
+    {
+        if (off <= limit)
+            return limit;
+        off--;
+        if (Utf8)
+        {
+            BOOL fatalErr = FALSE;
+            while (off > limit && Prepare(NULL, off, 1, fatalErr) == 1 && !fatalErr &&
+                   IsZeroWidthByte(off, Buffer[off - Seek]))
+            {
+                off--;
+            }
+        }
+    }
+    return off;
+}
+
+BOOL CViewerWindow::Utf8MeasureRow(__int64 begin, __int64 end, int columns, __int64& wrapOff,
+                                   __int64& charLen, BOOL& fatalErr)
+{
+    fatalErr = FALSE;
+    __int64 col = 0;
+    __int64 off = begin;
+    while (off < end)
+    {
+        __int64 len = Prepare(NULL, off, min(APROX_LINE_LEN, end - off), fatalErr);
+        if (fatalErr)
+            return FALSE;
+        if (len == 0)
+            break; // end of file
+        unsigned char* s = Buffer + (off - Seek);
+        for (; len > 0; len--, s++, off++)
+        {
+            if (IsZeroWidthByte(off, *s))
+                continue; // continuation bytes belong to the preceding character (Paint() never wraps before them)
+            if (columns > 0 && col >= columns)
+            {
+                wrapOff = off; // this character no longer fits into the row
+                charLen = col;
+                return TRUE;
+            }
+            if (*s == '\t')
+            {
+                int tab = (int)(Configuration.TabSize - (col % Configuration.TabSize));
+                if (columns > 0 && col + tab - 1 >= columns)
+                    tab = (int)max(1, columns - col); // at most to the edge, at least 1 character (see Paint())
+                col += tab;
+            }
+            else
+                col++;
+        }
+    }
+    charLen = col;
+    if (columns > 0)
+        wrapOff = col >= columns ? off : off + (columns - col);
+    else
+        wrapOff = -1;
+    return TRUE;
+}
+
+WCHAR* Utf8ToWide(const char* text, int len)
+{
+    if (len >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF)
+    { // skip the UTF-8 BOM
+        text += 3;
+        len -= 3;
+    }
+    int wideLen = len > 0 ? MultiByteToWideChar(CP_UTF8, 0, text, len, NULL, 0) : 0;
+    if (len > 0 && wideLen <= 0)
+        return NULL;
+    WCHAR* wide = (WCHAR*)malloc((wideLen + 1) * sizeof(WCHAR));
+    if (wide == NULL)
+    {
+        TRACE_E(LOW_MEMORY);
+        return NULL;
+    }
+    if (wideLen > 0)
+        MultiByteToWideChar(CP_UTF8, 0, text, len, wide, wideLen);
+    wide[wideLen] = 0;
+    return wide;
+}
+
+HGLOBAL ConvertUtf8HGlobalToAnsi(HGLOBAL h)
+{
+    HGLOBAL res = NULL;
+    char* text = (char*)HANDLES(GlobalLock(h));
+    if (text != NULL)
+    {
+        WCHAR* wide = Utf8ToWide(text, (int)strlen(text));
+        HANDLES(GlobalUnlock(h));
+        if (wide != NULL)
+        {
+            int ansiLen = WideCharToMultiByte(CP_ACP, 0, wide, -1, NULL, 0, NULL, NULL);
+            if (ansiLen > 0)
+            {
+                res = NOHANDLES(GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, ansiLen));
+                if (res != NULL)
+                {
+                    char* ansi = (char*)HANDLES(GlobalLock(res));
+                    if (ansi != NULL)
+                    {
+                        WideCharToMultiByte(CP_ACP, 0, wide, -1, ansi, ansiLen, NULL, NULL);
+                        HANDLES(GlobalUnlock(res));
+                    }
+                    else
+                    {
+                        NOHANDLES(GlobalFree(res));
+                        res = NULL;
+                    }
+                }
+            }
+            free(wide);
+        }
+    }
+    NOHANDLES(GlobalFree(h));
+    return res;
+}
+
+int CViewerWindow::AnsiToUtf8(const char* text, char* buf, int bufSize)
+{
+    buf[0] = 0;
+    WCHAR wide[FIND_TEXT_LEN];
+    int wideLen = MultiByteToWideChar(CP_ACP, 0, text, -1, wide, FIND_TEXT_LEN);
+    if (wideLen <= 0)
+        return 0;
+    int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, buf, bufSize, NULL, NULL);
+    if (len <= 0)
+    {
+        buf[0] = 0;
+        return 0;
+    }
+    return len - 1; // without the null terminator
+}
+
 BOOL CViewerWindow::GetOffsetOrXAbs(__int64 x, __int64* offset, __int64* offsetX, __int64 lineBegOff,
                                     __int64 lineCharLen, __int64 lineEndOff, BOOL& fatalErr, BOOL* onHexNum,
                                     BOOL getXFromOffset, __int64 findOffset, __int64* foundX)
@@ -1428,6 +1705,17 @@ BOOL CViewerWindow::GetOffsetOrXAbs(__int64 x, __int64* offset, __int64* offsetX
                 char* s = (char*)(Buffer + (off - Seek));
                 while (len--)
                 {
+                    // UTF-8: the offset may be returned only at a character boundary (not inside a multi-byte sequence)
+                    if (Utf8 && !getXFromOffset && x == lineLen && !IsZeroWidthByte(off, (unsigned char)*s))
+                    {
+                        if (foundX != NULL)
+                            *foundX = lineLen;
+                        if (offset != NULL)
+                            *offset = off;
+                        if (offsetX != NULL)
+                            *offsetX = lineLen;
+                        return TRUE;
+                    }
                     if (*s == '\t')
                     {
                         int tab = (int)(Configuration.TabSize - (lineLen % Configuration.TabSize));
@@ -1442,10 +1730,13 @@ BOOL CViewerWindow::GetOffsetOrXAbs(__int64 x, __int64* offset, __int64* offsetX
                         lineLen += tab;
                     }
                     else
-                        lineLen++;
+                    {
+                        if (!IsZeroWidthByte(off, (unsigned char)*s))
+                            lineLen++;
+                    }
                     s++;
                     off++;
-                    if (getXFromOffset ? findOffset == off : x == lineLen)
+                    if (getXFromOffset ? findOffset == off : (!Utf8 && x == lineLen))
                     {
                         if (foundX != NULL)
                             *foundX = lineLen;

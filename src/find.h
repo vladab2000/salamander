@@ -28,6 +28,7 @@ extern BOOL IsNotAlpha[256];
 #define LOOKIN_TEXT_LEN MAX_PATH // maximum text length in the combo box
 #define GREP_TEXT_LEN 201        // maximum text length in the combo box; NOTE: should match FIND_TEXT_LEN
 #define GREP_LINE_LEN 10000      // maximum line length for regular expressions (viewer uses a different macro)
+#define GREP_UTF8_PATTERNS 4     // maximum number of UTF-8 forms of the searched text (as typed, lower, upper, capitalized)
 
 // Length of the mapped view; must be greater than the length of a line for regexp + EOL +
 // AllocationGranularity
@@ -152,6 +153,13 @@ struct CGrepData
 
     CSearchData SearchData;
     CRegularExpression RegExp;
+
+    // UTF-8: the text from the Find dialog is ANSI; if it contains non-ASCII characters, its UTF-8
+    // forms are searched too (a file matches if any of the patterns is found)
+    CSearchData SearchDataUtf8[GREP_UTF8_PATTERNS]; // UTF-8 forms of the text (as typed + case variants)
+    int SearchDataUtf8Count;                        // number of used items in SearchDataUtf8
+    CRegularExpression RegExpUtf8;                  // UTF-8 form of the regular expression
+    BOOL UseRegExpUtf8;                             // TRUE = RegExpUtf8 is set and should be used
     // advanced search
     DWORD AttributesMask;  // mask first
     DWORD AttributesValue; // then compare
@@ -875,6 +883,10 @@ public:
 //
 
 BOOL OpenFindDialog(HWND hCenterAgainst, const char* initPath);
+
+// sets the UTF-8 forms of the searched (ANSI) 'text' into grepData.SearchDataUtf8 (or RegExpUtf8 for
+// a regular expression); nothing is set for hex mode or a text without non-ASCII characters
+void SetGrepUtf8Patterns(CGrepData& grepData, const char* text, BOOL regular, BOOL hexMode, BOOL caseSensitive);
 
 extern CFindOptions FindOptions;
 extern CFindIgnore FindIgnore;
